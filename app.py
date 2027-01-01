@@ -8,12 +8,23 @@ from dash.exceptions import PreventUpdate
 import plotly.express as px
 import plotly.graph_objects as go
 from datetime import datetime, timedelta
-from supabase import create_client, Client
+from supabase import create_client, Client, ClientOptions
 import requests
 # ── Supabase ───────────────────────────────────────────────────────────────────
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+
+# One server process handles every user, so a client must never be shared between
+# them: signing in changes the identity the client uses for later requests.
+def new_client() -> Client:
+    return create_client(SUPABASE_URL, SUPABASE_KEY, options=ClientOptions(
+        auto_refresh_token=False, persist_session=False))
+
+def user_db(session: dict) -> Client:
+    """Client that makes database requests as the user in this browser session."""
+    client = new_client()
+    client.postgrest.auth(session["token"])
+    return client
 
 # ── App ────────────────────────────────────────────────────────────────────────
 # ── OpenRouter ────────────────────────────────────────────────────────────────
@@ -605,78 +616,80 @@ app.index_string = (
 )
 
 # ── Supabase helpers ───────────────────────────────────────────────────────────
-def load_user_data(user_id: str) -> list:
+def load_user_data(session: dict) -> list:
     try:
-        res = supabase.table("sales_records").select("*").eq("user_id", user_id).execute()
+        res = user_db(session).table("sales_records").select("*").eq("user_id", session["user_id"]).execute()
         return res.data or []
     except Exception as e:
         print(f"[load_user_data] {e}")
         return []
 
-def insert_rows(user_id: str, df: pd.DataFrame):
+def insert_rows(session: dict, df: pd.DataFrame):
+    db = user_db(session)
     for _, row in df.iterrows():
         try:
-            supabase.table("sales_records").insert({
-                "user_id": user_id, "date": row["date"],
+            db.table("sales_records").insert({
+                "user_id": session["user_id"], "date": row["date"],
                 "product": row["product"], "sales": row["sales"],
                 "category": row.get("category", ""),
             }).execute()
         except Exception as e:
             print(f"[insert_rows] {e}")
 
-def delete_user_data(user_id: str):
+def delete_user_data(session: dict):
     try:
-        supabase.table("sales_records").delete().eq("user_id", user_id).execute()
+        user_db(session).table("sales_records").delete().eq("user_id", session["user_id"]).execute()
     except Exception as e:
         print(f"[delete_user_data] {e}")
 
 # ── Expense Supabase helpers ────────────────────────────────────────────────────────────────────────────
-def load_expense_data(user_id: str) -> list:
+def load_expense_data(session: dict) -> list:
     try:
-        res = supabase.table("expense_records").select("*").eq("user_id", user_id).execute()
+        res = user_db(session).table("expense_records").select("*").eq("user_id", session["user_id"]).execute()
         return res.data or []
     except Exception as e:
         print(f"[load_expense_data] {e}")
         return []
 
-def insert_expense_rows(user_id: str, df: pd.DataFrame):
+def insert_expense_rows(session: dict, df: pd.DataFrame):
+    db = user_db(session)
     for _, row in df.iterrows():
         try:
-            supabase.table("expense_records").insert({
-                "user_id": user_id, "date": row["date"],
+            db.table("expense_records").insert({
+                "user_id": session["user_id"], "date": row["date"],
                 "vendor": row["vendor"], "amount": row["amount"],
                 "category": row.get("category", ""),
             }).execute()
         except Exception as e:
             print(f"[insert_expense_rows] {e}")
 
-def delete_expense_data(user_id: str):
+def delete_expense_data(session: dict):
     try:
-        supabase.table("expense_records").delete().eq("user_id", user_id).execute()
+        user_db(session).table("expense_records").delete().eq("user_id", session["user_id"]).execute()
     except Exception as e:
         print(f"[delete_expense_data] {e}")
 
-def update_sales_record(record_id: str, data: dict):
+def update_sales_record(record_id: str, data: dict, session: dict):
     try:
-        supabase.table("sales_records").update(data).eq("id", record_id).execute()
+        user_db(session).table("sales_records").update(data).eq("id", record_id).eq("user_id", session["user_id"]).execute()
     except Exception as e:
         print(f"[update_sales_record] {e}")
 
-def delete_sales_record(record_id: str):
+def delete_sales_record(record_id: str, session: dict):
     try:
-        supabase.table("sales_records").delete().eq("id", record_id).execute()
+        user_db(session).table("sales_records").delete().eq("id", record_id).eq("user_id", session["user_id"]).execute()
     except Exception as e:
         print(f"[delete_sales_record] {e}")
 
-def update_expense_record(record_id: str, data: dict):
+def update_expense_record(record_id: str, data: dict, session: dict):
     try:
-        supabase.table("expense_records").update(data).eq("id", record_id).execute()
+        user_db(session).table("expense_records").update(data).eq("id", record_id).eq("user_id", session["user_id"]).execute()
     except Exception as e:
         print(f"[update_expense_record] {e}")
 
-def delete_expense_record(record_id: str):
+def delete_expense_record(record_id: str, session: dict):
     try:
-        supabase.table("expense_records").delete().eq("id", record_id).execute()
+        user_db(session).table("expense_records").delete().eq("id", record_id).eq("user_id", session["user_id"]).execute()
     except Exception as e:
         print(f"[delete_expense_record] {e}")
 
@@ -1592,7 +1605,7 @@ def login_user(btn_clicks, _email_input, _password_input, email, password):
     if not email or not password:
         return "Please fill in all fields.", no_update, no_update
     try:
-        res = supabase.auth.sign_in_with_password({"email": email, "password": password})
+        res = new_client().auth.sign_in_with_password({"email": email, "password": password})
         session_data = {"token": res.session.access_token, "user_id": res.user.id, "email": res.user.email}
         return "", session_data, "/dashboard"
     except Exception as e:
@@ -1616,7 +1629,7 @@ def signup_user(n_clicks, email, password):
     if len(password) < 6:
         return "Password must be at least 6 characters.", err
     try:
-        supabase.auth.sign_up({"email": email, "password": password})
+        new_client().auth.sign_up({"email": email, "password": password})
         return "Account created! Check your email to verify.", ok
     except Exception as e:
         print(f"[signup_user] {e}")
@@ -1662,7 +1675,9 @@ def sign_out(n_clicks, session):
     else:
         goodbye = '👋 You have been signed out.'
     try:
-        supabase.auth.sign_out()
+        if (session or {}).get('token'):
+            # 'local' ends this session only, not the user's other devices
+            new_client().auth.admin.sign_out(session['token'], 'local')
     except Exception as e:
         print(f'[sign_out] {e}')
     toast_style = {
@@ -1688,10 +1703,11 @@ def check_session(n, session, pathname):
     if not session or not session.get('token'):
         return '/login'
     try:
-        supabase.auth.get_user(session['token'])
-        raise PreventUpdate
+        new_client().auth.get_user(session['token'])
     except Exception:
         return '/login'
+    # Outside the try: PreventUpdate is an Exception, so it was caught above and logged users out
+    raise PreventUpdate
 
 # ── Theme toggle ───────────────────────────────────────────────────────────────
 @app.callback(
@@ -1811,8 +1827,8 @@ def manage_data(add_clicks, clear_clicks, upload_contents,
             raise PreventUpdate
         uploaded = parse_uploaded_file(upload_contents, filename)
         if uploaded is not None and not uploaded.empty:
-            insert_rows(user_id, uploaded)
-            refreshed = load_user_data(user_id)
+            insert_rows(session, uploaded)
+            refreshed = load_user_data(session)
             sty, msg = ok(f'\u2705 Loaded {filename} \u2014 {len(uploaded)} rows saved to Supabase')
             return refreshed, msg, sty, no_update, no_update, no_update
         sty, msg = err(f'\u274c Could not parse "{filename}". Use CSV/Excel with date, product, sales columns.')
@@ -1832,13 +1848,13 @@ def manage_data(add_clicks, clear_clicks, upload_contents,
             'sales':    [v],
             'category': [str(category).strip() if category else ''],
         })
-        insert_rows(user_id, new_row)
-        refreshed = load_user_data(user_id)
+        insert_rows(session, new_row)
+        refreshed = load_user_data(session)
         sty, msg = ok(f'\u2705 Added {str(product).strip()} \u2014 {fmt_cedi(v)} on {date}')
         return refreshed, msg, sty, '', None, ''
 
     if trigger == 'clear-data-btn':
-        delete_user_data(user_id)
+        delete_user_data(session)
         sty, msg = ok('\u2705 All data cleared from Supabase.')
         return [], msg, sty, '', None, ''
 
@@ -1856,7 +1872,7 @@ def manage_data(add_clicks, clear_clicks, upload_contents,
 )
 def populate_filters(stored_data, session, _reset):
     user_id = (session or {}).get('user_id')
-    records = load_user_data(user_id) if user_id else (stored_data or [])
+    records = load_user_data(session) if user_id else (stored_data or [])
     data = records_to_df(records)
 
     if data.empty:
@@ -1900,7 +1916,7 @@ def update_dashboard(stored_data, session, theme,
     t = theme or 'dark'
     th = THEME[t]
     user_id = (session or {}).get('user_id')
-    records = load_user_data(user_id) if user_id else (stored_data or [])
+    records = load_user_data(session) if user_id else (stored_data or [])
     full_data = records_to_df(records)
 
     # ── Apply filters ─────────────────────────────────────────────────────────
@@ -2334,7 +2350,7 @@ def manage_expense_data(add_clicks, clear_clicks, upload_contents,
             raise PreventUpdate
         uploaded = parse_expense_file(upload_contents, filename)
         if uploaded is not None and not uploaded.empty:
-            insert_expense_rows(user_id, uploaded)
+            insert_expense_rows(session, uploaded)
             sty, msg = ok(f'\u2705 Loaded {filename} \u2014 {len(uploaded)} expense rows saved')
             return msg, sty, no_update, no_update, no_update, rc
         sty, msg = err(f'\u274c Could not parse "{filename}". Use CSV/Excel with date, vendor, amount columns.')
@@ -2354,12 +2370,12 @@ def manage_expense_data(add_clicks, clear_clicks, upload_contents,
             'amount':   [v],
             'category': [str(category).strip() if category else ''],
         })
-        insert_expense_rows(user_id, new_row)
+        insert_expense_rows(session, new_row)
         sty, msg = ok(f'\u2705 Added {str(vendor).strip()} \u2014 {fmt_cedi(v)} on {date}')
         return msg, sty, '', None, '', rc
 
     if trigger == 'exp-clear-btn':
-        delete_expense_data(user_id)
+        delete_expense_data(session)
         sty, msg = ok('\u2705 All expense data cleared.')
         return msg, sty, '', None, '', rc
 
@@ -2380,7 +2396,7 @@ def populate_expense_filters(session, _reset, _refresh):
     user_id = (session or {}).get('user_id')
     if not user_id:
         return [], [], None, None
-    records = load_expense_data(user_id)
+    records = load_expense_data(session)
     data    = expense_records_to_df(records)
     if data.empty:
         return [], [], None, None
@@ -2429,7 +2445,7 @@ def update_expense_dashboard(session, theme, start_date, end_date,
         ef = empty_fig(t)
         return ef, ef, ef, ef, ef, [], html.Div(), no_prog, 'Log in to view expenses'
 
-    records   = load_expense_data(user_id)
+    records   = load_expense_data(session)
     full_data = expense_records_to_df(records)
     data      = full_data.copy()
 
@@ -2709,10 +2725,10 @@ def switch_all_tabs(_s, _e, _a):
 
 
 # ── AI Insights generator ─────────────────────────────────────────────────────
-def _build_data_summary(user_id):
+def _build_data_summary(session):
     """Build a compact data summary string to send to Claude."""
-    sales_records   = load_user_data(user_id)
-    expense_records = load_expense_data(user_id)
+    sales_records   = load_user_data(session)
+    expense_records = load_expense_data(session)
     sales_df   = records_to_df(sales_records)
     expense_df = expense_records_to_df(expense_records)
 
@@ -2796,7 +2812,7 @@ def generate_ai_insights(n_clicks, session):
                 'border': '1px solid #ef4444'}
 
     try:
-        data_summary = _build_data_summary(user_id)
+        data_summary = _build_data_summary(session)
     except Exception as e:
         print(f"[ai] data build error: {e}")
         return ('', '', '', '', '', '',
@@ -2924,6 +2940,8 @@ def open_sale_edit_modal(edit_n, cancel_n, selected_rows, table_data):
     prevent_initial_call=True,
 )
 def save_sale_edit(n_clicks, date, product, sales, category, record_id, session):
+    if not (session or {}).get('token'):
+        raise PreventUpdate
     if not n_clicks:
         raise PreventUpdate
     if not record_id:
@@ -2940,9 +2958,9 @@ def save_sale_edit(n_clicks, date, product, sales, category, record_id, session)
         'sales':    float(sales),
         'category': str(category).strip() if category else '',
     }
-    update_sales_record(str(record_id), updates)
+    update_sales_record(str(record_id), updates, session)
     user_id = (session or {}).get('user_id')
-    refreshed = load_user_data(user_id) if user_id else []
+    refreshed = load_user_data(session) if user_id else []
     return refreshed, MODAL_CLOSE, ''
 
 @app.callback(
@@ -2954,15 +2972,17 @@ def save_sale_edit(n_clicks, date, product, sales, category, record_id, session)
     prevent_initial_call=True,
 )
 def delete_sale_record(n_clicks, selected_rows, table_data, session):
+    if not (session or {}).get('token'):
+        raise PreventUpdate
     if not n_clicks or not selected_rows or not table_data:
         raise PreventUpdate
     row = table_data[selected_rows[0]]
     record_id = row.get('id')
     if not record_id:
         raise PreventUpdate
-    delete_sales_record(str(record_id))
+    delete_sales_record(str(record_id), session)
     user_id = (session or {}).get('user_id')
-    return load_user_data(user_id) if user_id else []
+    return load_user_data(session) if user_id else []
 
 
 # ── Expense record edit / delete callbacks ─────────────────────────────────────
@@ -3009,9 +3029,12 @@ def open_exp_edit_modal(edit_n, cancel_n, selected_rows, table_data):
     State('edit-exp-category',  'value'),
     State('exp-edit-store',     'data'),
     State('exp-refresh',        'data'),
+    State('session-store',   'data'),
     prevent_initial_call=True,
 )
-def save_exp_edit(n_clicks, date, vendor, amount, category, record_id, refresh_val):
+def save_exp_edit(n_clicks, date, vendor, amount, category, record_id, refresh_val, session):
+    if not (session or {}).get('token'):
+        raise PreventUpdate
     if not n_clicks:
         raise PreventUpdate
     if not record_id:
@@ -3028,7 +3051,7 @@ def save_exp_edit(n_clicks, date, vendor, amount, category, record_id, refresh_v
         'amount':   float(amount),
         'category': str(category).strip() if category else '',
     }
-    update_expense_record(str(record_id), updates)
+    update_expense_record(str(record_id), updates, session)
     return (refresh_val or 0) + 1, MODAL_CLOSE, ''
 
 @app.callback(
@@ -3037,16 +3060,19 @@ def save_exp_edit(n_clicks, date, vendor, amount, category, record_id, refresh_v
     State('exp-data-table',  'selected_rows'),
     State('exp-data-table',  'data'),
     State('exp-refresh',     'data'),
+    State('session-store',   'data'),
     prevent_initial_call=True,
 )
-def delete_exp_record(n_clicks, selected_rows, table_data, refresh_val):
+def delete_exp_record(n_clicks, selected_rows, table_data, refresh_val, session):
+    if not (session or {}).get('token'):
+        raise PreventUpdate
     if not n_clicks or not selected_rows or not table_data:
         raise PreventUpdate
     row = table_data[selected_rows[0]]
     record_id = row.get('id')
     if not record_id:
         raise PreventUpdate
-    delete_expense_record(str(record_id))
+    delete_expense_record(str(record_id), session)
     return (refresh_val or 0) + 1
 
 
